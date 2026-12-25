@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Мой гроубокс</title>
+<style>
+  body { font-family: -apple-system, sans-serif; background: #111; color: #eee; margin: 0; padding: 24px; text-align: center; }
+  button { font-size: 20px; padding: 16px 28px; border: 0; border-radius: 12px; background: #2f7df6; color: #fff; }
+  #status { font-size: 18px; margin-top: 24px; white-space: pre-line; }
+</style>
+</head>
+<body>
+<h1>Мой гроубокс</h1>
+<button id="connect">Подключить контроллер</button>
+<p id="status">Не подключено</p>
+<script>
+const statusEl = document.getElementById('status');
+let device = null;
+
+document.getElementById('connect').addEventListener('click', async () => {
+  if (!navigator.bluetooth) {
+    statusEl.textContent = 'Этот браузер не поддерживает Web Bluetooth. Откройте страницу в Bluefy.';
+    return;
+  }
+  try {
+    statusEl.textContent = 'Выберите контроллер в списке…';
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'SF-GGS' }]
+    });
+    device.addEventListener('gattserverdisconnected', () => {
+      statusEl.textContent = 'Связь прервана';
+    });
+    statusEl.textContent = 'Подключаюсь к ' + device.name + '…';
+    await device.gatt.connect();
+    statusEl.textContent = 'Подключено ✅\n' + device.name;
+  } catch (error) {
+    statusEl.textContent = 'Не получилось: ' + error.message;
+  }
+});
+</script>
+</body>
+</html>
