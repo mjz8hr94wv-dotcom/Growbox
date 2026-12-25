@@ -1,43 +1,134 @@
-<!DOCTYPE html>
-<html lang="ru">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Мой гроубокс</title>
+<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Мой гроубокс</title>
 <style>
-  body { font-family: -apple-system, sans-serif; background: #111; color: #eee; margin: 0; padding: 24px; text-align: center; }
-  button { font-size: 20px; padding: 16px 28px; border: 0; border-radius: 12px; background: #2f7df6; color: #fff; }
-  #status { font-size: 18px; margin-top: 24px; white-space: pre-line; }
-</style>
-</head>
-<body>
-<h1>Мой гроубокс</h1>
-<button id="connect">Подключить контроллер</button>
-<p id="status">Не подключено</p>
+body{font-family:-apple-system,sans-serif;background:#10160f;color:#e8efe4;margin:0 auto;padding:16px;max-width:760px}
+button,input,select{font:inherit;border-radius:10px;border:1px solid #3a4a36;padding:10px 14px;background:#1c261a;color:inherit}
+button{background:#3f7d34}.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:12px 0}
+.c{background:#1c261a;border-radius:14px;padding:12px}.c b{display:block;font-size:28px}
+label{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:6px 0}input{width:130px}
+pre{white-space:pre-wrap;word-break:break-all;font-size:12px;background:#1c261a;padding:10px;border-radius:10px}
+</style></head><body>
+<h2>Мой гроубокс</h2>
+<button id="con">Подключить</button> <span id="st">Не подключено</span>
+<div class="g" id="sens"></div><div class="g" id="devs"></div>
+<h3>Настройки модуля</h3>
+<select id="mod"><option value="blower">Вытяжка (Ventilation Fan)</option><option value="fan">Вентилятор</option><option value="light">Свет</option><option value="heater">Обогреватель</option><option value="humidifier">Увлажнитель</option></select>
+<button id="read">Прочитать</button> <button id="all">Прочитать всё</button>
+<div id="form"></div>
+<button id="save" hidden>Записать</button> <button id="undo" hidden>Вернуть как было</button>
+<h3>Журнал</h3><button id="copy">Скопировать</button><pre id="log"></pre>
 <script>
-const statusEl = document.getElementById('status');
-let device = null;
-
-document.getElementById('connect').addEventListener('click', async () => {
-  if (!navigator.bluetooth) {
-    statusEl.textContent = 'Этот браузер не поддерживает Web Bluetooth. Откройте страницу в Bluefy.';
-    return;
+const enc=new TextEncoder(),$=i=>document.getElementById(i);
+const KEY=enc.encode('iVi6D24KxbrvXUuO'),IV=enc.encode('RnWokNEvKW6LcWJg');
+let tx,buf=[],parts={},pid,uid,block,mod,armed;const wait={};
+const log=t=>$('log').textContent=(new Date().toLocaleTimeString()+' '+t+'\n'+$('log').textContent).slice(0,30000);
+const crc=a=>{let c=65535;for(const b of a){c^=b;for(let i=0;i<8;i++)c=c&1?(c>>>1)^0xA001:c>>>1}return c};
+const u16=(a,i)=>a[i]<<8|a[i+1],u32=(a,i)=>u16(a,i)*65536+u16(a,i+2);
+const be=(n,l)=>Array.from({length:l},(_,i)=>Math.floor(n/256**(l-1-i))%256);
+const aes=u=>crypto.subtle.importKey('raw',KEY,'AES-CBC',false,[u]);
+function rx(b){
+  buf.push(...b);
+  while(buf.length>=22){
+    if(!(buf[0]==170&&buf[1]==170&&buf[2]==0&&buf[3]==3)){buf.shift();continue}
+    const n=u16(buf,4)+8;if(n<22||n>2048){buf.shift();continue}
+    if(buf.length<n)return;
+    const p=buf.splice(0,n);
+    if(crc(p.slice(0,-2))!=u16(p,n-2))continue;
+    const total=u32(p,10),off=u32(p,14),len=u16(p,18),id=u16(p,8)+':'+total;
+    if(total>65536||off+len>total)continue;
+    const m=parts[id]||(parts[id]={d:new Uint8Array(total),got:{}});
+    m.d.set(p.slice(20,20+len),off);m.got[off]=len;
+    if(Object.values(m.got).reduce((a,x)=>a+x,0)>=total){delete parts[id];open(m.d)}
   }
-  try {
-    statusEl.textContent = 'Выберите контроллер в списке…';
-    device = await navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: 'SF-GGS' }]
-    });
-    device.addEventListener('gattserverdisconnected', () => {
-      statusEl.textContent = 'Связь прервана';
-    });
-    statusEl.textContent = 'Подключаюсь к ' + device.name + '…';
-    await device.gatt.connect();
-    statusEl.textContent = 'Подключено ✅\n' + device.name;
-  } catch (error) {
-    statusEl.textContent = 'Не получилось: ' + error.message;
+}
+async function open(d){
+  try{
+    const t=await crypto.subtle.decrypt({name:'AES-CBC',iv:IV},await aes('decrypt'),d);
+    const m=JSON.parse(new TextDecoder().decode(t).replace(/\0+$/,''));
+    pid=m.pid||pid;uid=m.uid||uid;
+    if(wait[m.msgId]){wait[m.msgId](m);delete wait[m.msgId]}
+    if(m.method=='getDevSta')show(m.data||{});
+  }catch(e){log('Ошибка расшифровки: '+e.name)}
+}
+const card=(n,v)=>`<div class="c">${n}<b>${v}</b></div>`;
+function show(d){
+  const s=d.sensor||{};
+  $('sens').innerHTML=card('Температура',(s.temp??'--')+'°')+card('Влажность',(s.humi??'--')+'%')+card('VPD',s.vpd??'--');
+  $('devs').innerHTML=[...$('mod').options].map(o=>{const x=d[o.value];return card(o.text,x?(x.level??(x.on?'вкл':'выкл')):'нет данных')}).join('');
+}
+async function send(method,params){
+  if(!tx)throw Error('нет связи');
+  if(!pid)throw Error('подождите первые данные с контроллера');
+  const msgId=String(Date.now());
+  const json=JSON.stringify({method,pid,params,msgId,uid});
+  const c=new Uint8Array(await crypto.subtle.encrypt({name:'AES-CBC',iv:IV},await aes('encrypt'),enc.encode(json)));
+  const reply=new Promise((ok,no)=>{wait[msgId]=ok;setTimeout(()=>no(Error('нет ответа')),8000)});
+  reply.catch(()=>{});
+  const all=crc(c);
+  for(let o=0;o<c.length;o+=160){
+    const part=c.slice(o,o+160);
+    const p=[170,170,0,3,...be(part.length+14,2),0,2,...be(all,2),...be(c.length,4),...be(o,4),...be(part.length,2),...part];
+    p.push(...be(crc(p),2));
+    await tx.writeValueWithResponse(new Uint8Array(p));
   }
+  const r=await reply;log(method+' → '+JSON.stringify(r));return r;
+}
+const names={level:'Мощность',mLevel:'Мощность вручную',mOnOff:'Включено (1/0)',on:'Включено (1/0)',modeType:'Режим (номер)',startTime:'Начало',endTime:'Конец',minSpeed:'Мин. скорость',maxSpeed:'Макс. скорость'};
+function form(o,box){
+  for(const [k,v] of Object.entries(o)){
+    if(v&&typeof v=='object'){
+      const f=document.createElement('fieldset');f.innerHTML=`<legend>${names[k]||k}</legend>`;box.append(f);form(v,f);continue}
+    const l=document.createElement('label'),i=document.createElement('input');
+    l.textContent=names[k]||k;
+    const sw=/^(mOnOff|on)$/.test(k),sl=/^(mLevel|level)$/.test(k)&&mod!='fan';
+    if(sw){i.type='checkbox';i.checked=!!v;i.onchange=()=>o[k]=i.checked?1:0}
+    else{
+      i.type=sl?'range':'text';if(sl){i.min=0;i.max=100}
+      i.value=v;const out=document.createElement('b');if(sl)out.textContent=v+'%';
+      i.oninput=()=>{o[k]=typeof v=='number'&&i.value!==''&&!isNaN(i.value)?Number(i.value):i.value;if(sl)out.textContent=i.value+'%'};
+      l.append(out);
+    }
+    l.append(i);box.append(l);
+  }
+}
+async function read(){
+  mod=$('mod').value;
+  const r=await send('getConfigField',{keyPath:['device',mod]});
+  const d=r.data||{};block=d[mod]||d.device?.[mod];
+  $('form').innerHTML='';$('save').hidden=!block;
+  if(!block){log('Блок настроек не найден. Пришлите этот журнал.');return}
+  try{if(!localStorage['bak_'+mod])localStorage['bak_'+mod]=JSON.stringify(block)}catch{}
+  $('undo').hidden=false;form(block,$('form'));
+}
+async function write(b){
+  const want=JSON.stringify(b);
+  await send('setConfigField',{keyPath:['device',mod],[mod]:b});
+  $('st').textContent='Проверяю запись (12 с)…';
+  await new Promise(r=>setTimeout(r,12000));
+  await read();
+  $('st').textContent=JSON.stringify(block)==want?'Записано ✅':'Контроллер вернул другие значения, смотрите журнал';
+}
+const run=f=>()=>f().catch(e=>{log(e.message);$('st').textContent=e.message});
+$('read').onclick=run(read);
+$('all').onclick=run(async()=>{
+  for(const o of $('mod').options){
+    try{await send('getConfigField',{keyPath:['device',o.value]})}catch(e){log(o.value+': '+e.message)}
+  }
+  $('st').textContent='Готово. Нажмите «Скопировать» в журнале';
 });
-</script>
-</body>
-</html>
+$('mod').onchange=()=>{block=null;$('form').innerHTML='';$('save').hidden=$('undo').hidden=true};
+$('save').onclick=run(async()=>{
+  if(!armed){armed=1;$('save').textContent='Нажмите ещё раз';setTimeout(()=>{armed=0;$('save').textContent='Записать'},4000);return}
+  armed=0;$('save').textContent='Записать';await write(block);
+});
+$('undo').onclick=run(async()=>write(JSON.parse(localStorage['bak_'+mod])));
+$('copy').onclick=()=>navigator.clipboard.writeText($('log').textContent);
+$('con').onclick=run(async()=>{
+  const d=await navigator.bluetooth.requestDevice({filters:[{namePrefix:'SF-GGS'}],optionalServices:[0xFF00]});
+  d.ongattserverdisconnected=()=>{tx=null;$('st').textContent='Связь прервана'};
+  $('st').textContent='Подключаюсь…';buf=[];parts={};
+  const s=await(await d.gatt.connect()).getPrimaryService(0xFF00);
+  const n=await s.getCharacteristic(0xFF01);tx=await s.getCharacteristic(0xFF02);
+  n.addEventListener('characteristicvaluechanged',e=>{const v=e.target.value;rx(new Uint8Array(v.buffer,v.byteOffset,v.byteLength))});
+  await n.startNotifications();$('st').textContent='Подключено ✅';
+});
+</script></body></html>
