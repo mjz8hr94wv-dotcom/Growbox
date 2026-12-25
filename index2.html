@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Мой гроубокс</title>
+<style>
+  body { font-family: -apple-system, sans-serif; background: #111; color: #eee; margin: 0; padding: 20px; text-align: center; }
+  button { font-size: 20px; padding: 16px 28px; border: 0; border-radius: 12px; background: #2f7df6; color: #fff; }
+  #status, #info { white-space: pre-line; }
+  #info { color: #999; font-size: 14px; }
+  .cards { display: flex; gap: 10px; max-width: 700px; margin: 16px auto; }
+  .card { flex: 1; background: #222; border-radius: 14px; padding: 16px 4px; }
+  .value { font-size: 32px; font-weight: 600; margin-top: 8px; }
+  pre { text-align: left; background: #1b1b1b; padding: 12px; border-radius: 10px; white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>Мой гроубокс</h1>
+<button id="connect">Подключить контроллер</button>
+<p id="status">Не подключено</p>
+<div class="cards">
+  <div class="card">Температура<div class="value" id="temp">--</div></div>
+  <div class="card">Влажность<div class="value" id="humi">--</div></div>
+  <div class="card">VPD<div class="value" id="vpd">--</div></div>
+</div>
+<p id="info"></p>
+<pre id="raw">Данные появятся здесь</pre>
+<script>
+// Только чтение: страница ничего не отправляет на контроллер и в интернет.
+const KEY = new TextEncoder().encode('iVi6D24KxbrvXUuO');
+const IV = new TextEncoder().encode('RnWokNEvKW6LcWJg');
+const $ = id => document.getElementById(id);
+
+let buffer = [];
+const messages = new Map();
+let received = 0, decoded = 0, firstBytes = '';
+
+function crc16(bytes) {
+  let crc = 0xFFFF;
+  for (const b of bytes) {
+    crc ^= b;
+    for (let i = 0; i < 8; i++) crc = (crc & 1) ? (crc >>> 1) ^ 0xA001 : crc >>> 1;
+  }
+  return crc;
+}
+const u16 = (a, i) => (a[i] << 8) | a[i + 1];
+const u32 = (a, i) => u16(a, i) * 65536 + u16(a, i + 2);
+
+function findStart() {
+  for (let i = 0; i + 3 < buffer.length; i++) {
+    if (buffer[i] === 0xAA && buffer[i+1] === 0xAA && buffer[i+2] === 0 && buffer[i+3] === 3) return i;
+  }
+  return -1;
+}
+
+function onData(bytes) {
+  received += bytes.length;
+  if (!firstBytes) firstBytes = Array.from(bytes.slice(0, 24), b => b.toString(16).padStart(2, '0')).join(' ');
+  buffer.push(...bytes);
+
+  while (true) {
+    const start = findStart();
+    if (start < 0) { buffer = buffer.slice(-3); break; }
+    buffer = buffer.slice(start);
+    if (buffer.length < 22) break;
+    const size = u16(buffer, 4) + 8;
+    if (size < 22 || size > 2048) { buffer = buffer.slice(1); continue; }
+    if (buffer.length < size) break;
+    const packet = buffer.slice(0, size);
+    if (crc16(packet.slice(0, -2)) !== u16(packet, size - 2)) { buffer = buffer.slice(1); continue; }
+    buffer = buffer.slice(size);
+    addChunk(packet);
+  }
+  showInfo();
+}
+
+function addChunk(p) {
+  const total = u32(p, 10), offset = u32(p, 14), length = u16(p, 18);
+  if (total === 0 || total > 65536 || offset + length > total) return;
+  const id = u16(p, 8) + ':' + total;
+  if (!messages.has(id)) {
+    if (messages.size >= 8) messages.delete(messages.keys().next().value);
+    messages.set(id, { data: new Uint8Array(total), got: new Map() });
+  }
+  const m = messages.get(id);
+  m.data.set(p.slice(20, 20 + length), offset);
+  m.got.set(offset, length);
+  let sum = 0;
+  for (const n of m.got.values()) sum += n;
+  if (sum >= total) { messages.delete(id); decrypt(m.data); }
+}
+
+async function decrypt(data) {
+  try {
+    const key = await crypto.subtle.importKey('raw', KEY, 'AES-CBC', false, ['decrypt']);
+    const plain = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: IV }, key, data);
+    show(JSON.parse(new TextDecoder().decode(plain).replace(/\0+$/, '')));
+  } catch (e) {
+    $('status').textContent = 'Не удалось расшифровать: ' + (e.message || e.name);
+  }
+}
+
+function show(msg) {
+  decoded++;
+  showInfo();
+  if (msg.method !== 'getDevSta') return;
+  const sensor = (msg.data && msg.data.sensor) || {};
+  const pick = (name, unit) => sensor[name] === undefined ? '--' : sensor[name] + unit;
+  $('temp').textContent = pick('temp', '°');
+  $('humi').textContent = pick('humi', '%');
+  $('vpd').textContent = pick('vpd', '');
+  $('raw').textContent = JSON.stringify(msg.data, null, 1);
+}
+
+function showInfo() {
+  $('info').textContent = 'Получено байт: ' + received + ' · сообщений: ' + decoded +
+    (decoded ? '' : '\nНачало данных: ' + firstBytes);
+}
+
+$('connect').addEventListener('click', async () => {
+  if (!navigator.bluetooth) {
+    $('status').textContent = 'Этот браузер не поддерживает Web Bluetooth.';
+    return;
+  }
+  try {
+    $('status').textContent = 'Выберите контроллер в списке…';
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'SF-GGS' }],
+      optionalServices: [0xFF00]
+    });
+    device.addEventListener('gattserverdisconnected', () => {
+      $('status').textContent = 'Связь прервана. Нажмите кнопку ещё раз.';
+    });
+    $('status').textContent = 'Подключаюсь…';
+    buffer = []; messages.clear(); received = 0; decoded = 0; firstBytes = '';
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(0xFF00);
+    const notify = await service.getCharacteristic(0xFF01);
+    notify.addEventListener('characteristicvaluechanged', event => {
+      const v = event.target.value;
+      onData(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+    });
+    await notify.startNotifications();
+    $('status').textContent = 'Подключено ✅ Жду данные (до 15 секунд)…';
+  } catch (error) {
+    $('status').textContent = 'Не получилось: ' + error.message;
+  }
+});
+</script>
+</body>
+</html>
